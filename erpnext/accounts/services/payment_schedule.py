@@ -65,7 +65,11 @@ class PaymentScheduleService:
 					doc.ignore_default_payment_terms_template = 1
 			elif doc.get("payment_terms_template"):
 				data = get_payment_terms(
-					doc.payment_terms_template, posting_date, grand_total, base_grand_total
+					doc.payment_terms_template,
+					posting_date,
+					grand_total,
+					base_grand_total,
+					receipt_date=get_receipt_date(doc),
 				)
 				for item in data:
 					doc.append("payment_schedule", item)
@@ -172,7 +176,9 @@ class PaymentScheduleService:
 
 			if automatically_fetch_payment_terms:
 				if schedule.due_date_based_on:
-					payment_schedule["due_date"] = get_due_date(schedule, posting_date)
+					payment_schedule["due_date"] = get_due_date(
+						schedule, posting_date, receipt_date=get_receipt_date(doc)
+					)
 					payment_schedule["due_date_based_on"] = schedule.due_date_based_on
 					payment_schedule["credit_days"] = cint(schedule.credit_days)
 					payment_schedule["credit_months"] = cint(schedule.credit_months)
@@ -335,6 +341,28 @@ def linked_order_has_payment_schedule(po_or_so) -> list:
 	return frappe.get_all("Payment Schedule", filters={"parent": po_or_so})
 
 
+def get_receipt_date(doc) -> DateTimeLikeObject | None:
+	"""Earliest goods receipt backing this document.
+
+	Where an invoice draws on several receipts the earliest one governs, because
+	the clock in receipt-based regimes runs from delivery and the supplier should
+	not lose days to the buyer's choice of when to invoice.
+	"""
+	if doc.get("doctype") != "Purchase Invoice":
+		return None
+
+	receipts = {d.get("purchase_receipt") for d in (doc.get("items") or []) if d.get("purchase_receipt")}
+	if not receipts:
+		return None
+
+	dates = frappe.get_all(
+		"Purchase Receipt",
+		filters={"name": ("in", list(receipts)), "docstatus": 1},
+		pluck="posting_date",
+	)
+	return min(dates) if dates else None
+
+
 @frappe.whitelist()
 def get_payment_terms(
 	terms_template: str,
@@ -342,6 +370,7 @@ def get_payment_terms(
 	grand_total: float | None = None,
 	base_grand_total: float | None = None,
 	bill_date: DateTimeLikeObject | None = None,
+	receipt_date: DateTimeLikeObject | None = None,
 ) -> list:
 	if not terms_template:
 		return
@@ -350,7 +379,9 @@ def get_payment_terms(
 	schedule = []
 	for d in terms_doc.get("terms"):
 		d = frappe._dict(d.as_dict())
-		term_details = get_payment_term_details(d, posting_date, grand_total, base_grand_total, bill_date)
+		term_details = get_payment_term_details(
+			d, posting_date, grand_total, base_grand_total, bill_date, receipt_date
+		)
 		schedule.append(term_details)
 
 	return schedule
@@ -363,6 +394,7 @@ def get_payment_term_details(
 	grand_total: float | None = None,
 	base_grand_total: float | None = None,
 	bill_date: DateTimeLikeObject | None = None,
+	receipt_date: DateTimeLikeObject | None = None,
 ) -> frappe._dict:
 	term_details = frappe._dict()
 	if isinstance(term, str):
@@ -392,7 +424,7 @@ def get_payment_term_details(
 	has_discount = flt(term.get("discount"))
 	date = bill_date or posting_date
 	if date:
-		term_details.due_date = get_due_date(term, date)
+		term_details.due_date = get_due_date(term, date, receipt_date=receipt_date)
 		term_details.discount_date = get_discount_date(term, date) if has_discount else None
 
 	if posting_date and getdate(term_details.due_date) < getdate(posting_date):
@@ -401,7 +433,7 @@ def get_payment_term_details(
 	return term_details
 
 
-def get_due_date(term, posting_date=None, bill_date=None):
+def get_due_date(term, posting_date=None, bill_date=None, receipt_date=None):
 	due_date = None
 	date = bill_date or posting_date
 	if term.due_date_based_on == "Day(s) after invoice date":
@@ -410,6 +442,13 @@ def get_due_date(term, posting_date=None, bill_date=None):
 		due_date = add_days(get_last_day(date), cint(term.credit_days))
 	elif term.due_date_based_on == "Month(s) after the end of the invoice month":
 		due_date = get_last_day(add_months(date, cint(term.credit_months)))
+	elif term.due_date_based_on == "Day(s) after receipt date":
+		# Several jurisdictions run the payment clock from receipt of the goods
+		# rather than the invoice date -- India's MSMED Act s.15 and the EU Late
+		# Payment Directive 2011/7/EU among them. Fall back to the invoice date
+		# when nothing has been received yet, so this term can never produce a
+		# null due date on an invoice raised ahead of delivery.
+		due_date = add_days(receipt_date or date, cint(term.credit_days))
 	return due_date
 
 
